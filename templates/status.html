@@ -92,6 +92,12 @@
 </div>
         <div class="top-actions">
             <button class="button" onclick="fetchStatus()"><i class="fa-solid fa-sync"></i> Refresh</button>
+			<div style="display: flex; align-items: center; gap: 8px; background: #474747; padding: 4px 12px; border-radius: 8px; border: 1px solid #555;">
+                <label style="color: white; cursor: pointer; display: flex; align-items: center; gap: 6px; margin: 0; font-size: 0.9em;">
+                    <input type="checkbox" id="toggle-logging" onchange="toggleLogging()"> Enable Debug Logging
+                </label>
+                <a href="/api/download_log" id="btn-download-log" class="button" style="display: none; background-color: #6b7280; padding: 4px 10px; font-size: 0.85em;"><i class="fa-solid fa-download"></i> Download</a>
+            </div>
 			<button class="button" style="background-color: #dc3545;" onclick="fetch('/api/restart_adb').then(() => { alert('ADB Server Restarted!'); fetchStatus(); })">
     <i class="fa-solid fa-power-off"></i> Restart ADB
 </button>
@@ -955,13 +961,17 @@
         }
 
         async function loadConfig() {
-		checkForUpdates();
+            checkForUpdates();
             const res = await fetch('/api/config');
             config = await res.json();
             config.tuners = config.tuners || [];
             config.providers = config.providers || [];
             config.channels = config.channels || [];
             
+            // Sync the UI toggle state with the server config
+            document.getElementById('toggle-logging').checked = config.enable_logging || false;
+            document.getElementById('btn-download-log').style.display = config.enable_logging ? 'inline-flex' : 'none';
+
             markSaved();
             renderTables();
             
@@ -971,6 +981,18 @@
             } else {
                 pollActiveTuners();
             }
+        }
+		
+		async function toggleLogging() {
+            config.enable_logging = document.getElementById('toggle-logging').checked;
+            document.getElementById('btn-download-log').style.display = config.enable_logging ? 'inline-flex' : 'none';
+            
+            // Post silently without triggering the floating "Save Now" banner
+            await fetch('/api/config', { 
+                method: 'POST', 
+                headers: {'Content-Type': 'application/json'}, 
+                body: JSON.stringify(config) 
+            });
         }
 		
 		async function applyUpdate() {
@@ -1379,34 +1401,47 @@
         }
         
         async function autoDetectCard() {
-            const devSelect = document.getElementById('tuner-video-dev');
-            if (devSelect.selectedIndex === -1) return;
-            const devName = devSelect.options[devSelect.selectedIndex].text;
-            
-            const display = document.getElementById('capture-settings-display');
-            display.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Hardware probe initiated... Please wait.';
-            display.style.color = '#7dd3fc';
-            
-            try {
-                const res = await fetch('/api/probe_device?name=' + encodeURIComponent(devName));
-                if (!res.ok) throw new Error("Probe failed");
-                const data = await res.json();
-                
-                document.getElementById('tuner-capture-format').value = data.format;
-                document.getElementById('tuner-capture-size').value = data.size;
-                document.getElementById('tuner-capture-fps').value = data.fps;
-                
-                display.style.color = 'var(--success-color)';
-                display.innerHTML = `<i class="fa-solid fa-check"></i> Optimal settings captured!<br><span style="color:#ccc; margin-left:22px; font-size:0.9em;">Format: ${escapeHTML(data.format)} | Size: ${escapeHTML(data.size)} | Max FPS: ${escapeHTML(data.fps)}</span>`;
-            } catch (err) {
-                display.style.color = 'var(--error-color)';
-                display.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Probe failed. Defaulting to standard definitions.';
-                
-                document.getElementById('tuner-capture-format').value = 'mjpeg';
-                document.getElementById('tuner-capture-size').value = '1920x1080';
-                document.getElementById('tuner-capture-fps').value = '60';
-            }
+    const display = document.getElementById('capture-settings-display');
+    display.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Checking USB bus for capture cards...';
+    display.style.color = '#7dd3fc';
+
+    try {
+        const res = await fetch('/api/auto_detect_capture');
+        const data = await res.json();
+
+        if (data.status === 'multiple_detected') {
+            display.style.color = 'var(--error-color)';
+            display.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> <strong>USB Bus Warning:</strong> ${escapeHTML(data.message)}`;
+            alert(data.message);
+            return;
         }
+
+        if (data.status === 'none_found') {
+            display.style.color = 'var(--error-color)';
+            display.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> ${escapeHTML(data.message)}`;
+            return;
+        }
+
+        // Auto-select detected video and audio
+        document.getElementById('tuner-video-dev').value = data.video_device.id;
+        document.getElementById('tuner-audio-dev').value = data.audio_device.id;
+
+        // Automatically trigger your hardware limits probe
+        const probeRes = await fetch('/api/probe_device?name=' + encodeURIComponent(data.video_device.name));
+        const probeData = await probeRes.json();
+
+        document.getElementById('tuner-capture-format').value = probeData.format;
+        document.getElementById('tuner-capture-size').value = probeData.size;
+        document.getElementById('tuner-capture-fps').value = probeData.fps;
+
+        display.style.color = 'var(--success-color)';
+        display.innerHTML = `<i class="fa-solid fa-check"></i> Paired: <strong>${escapeHTML(data.video_device.name)}</strong> + <strong>${escapeHTML(data.audio_device.name)}</strong><br>` +
+            `<span style="color:#ccc; font-size:0.85em;">${escapeHTML(probeData.format)} | ${escapeHTML(probeData.size)} @ ${escapeHTML(probeData.fps)}fps</span>`;
+    } catch (err) {
+        display.style.color = 'var(--error-color)';
+        display.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Auto-detection failed.';
+    }
+}
 
         function moveChannel(idx, direction) {
             if (idx + direction < 0 || idx + direction >= config.channels.length) return;
@@ -1535,21 +1570,41 @@
         document.getElementById('provider-form').onsubmit = e => {
             e.preventDefault();
             const i = parseInt(document.getElementById('provider-index').value);
+            const oldId = (i !== -1 && config.providers[i]) ? (config.providers[i].id || '').trim() : null;
+            const newId = document.getElementById('prov-id').value.trim();
+
             const data = { 
-                name: document.getElementById('prov-name').value, 
-                id: document.getElementById('prov-id').value, 
-                package_name: document.getElementById('prov-package').value, 
-                component: document.getElementById('prov-component').value, 
-				fire_package_name: document.getElementById('prov-fire-package').value,
-				fire_component: document.getElementById('prov-fire-component').value,
-                url_template: document.getElementById('prov-url').value,
+                name: document.getElementById('prov-name').value.trim(), 
+                id: newId, 
+                package_name: document.getElementById('prov-package').value.trim(), 
+                component: document.getElementById('prov-component').value.trim(), 
+                fire_package_name: document.getElementById('prov-fire-package').value.trim(),
+                fire_component: document.getElementById('prov-fire-component').value.trim(),
+                url_template: document.getElementById('prov-url').value.trim(),
                 pre_tune_macro: document.getElementById('prov-pretune').value,
                 post_tune_macro: document.getElementById('prov-posttune').value,
                 keep_warm: document.getElementById('prov-keep-warm').checked,
                 warmup_macro: document.getElementById('prov-warmup').value,
                 splash_delay_ms: parseInt(document.getElementById('prov-splash-delay').value) || 0
             };
-            if(i === -1) config.providers.push(data); else config.providers[i] = data;
+
+            if (i === -1) {
+                config.providers.push(data);
+            } else {
+                config.providers[i] = data;
+                // Cascade provider ID rename to assigned channels
+                if (oldId && oldId !== newId) {
+                    config.channels.forEach(c => {
+                        if ((c.provider_id || '').trim() === oldId) {
+                            c.provider_id = newId;
+                        }
+                    });
+                    if (currentProviderFilter === oldId) {
+                        currentProviderFilter = newId;
+                    }
+                }
+            }
+
             markUnsaved(); 
             renderTables(); 
             closeModal('provider-modal');
@@ -1557,7 +1612,8 @@
 
         function delProvider(i) {
             const provider = config.providers[i];
-            const assignedChannels = config.channels.filter(c => c.provider_id === provider.id);
+            const targetId = (provider.id || '').trim();
+            const assignedChannels = config.channels.filter(c => (c.provider_id || '').trim() === targetId);
             
             let confirmMsg = `Are you sure you want to delete the provider "${provider.name}"?`;
             if (assignedChannels.length > 0) {
@@ -1565,10 +1621,10 @@
             }
 
             if (confirm(confirmMsg)) {
-                config.channels = config.channels.filter(c => c.provider_id !== provider.id);
+                config.channels = config.channels.filter(c => (c.provider_id || '').trim() !== targetId);
                 config.providers.splice(i, 1);
                 
-                if (currentProviderFilter === provider.id) {
+                if ((currentProviderFilter || '').trim() === targetId) {
                     currentProviderFilter = 'all';
                 }
                 

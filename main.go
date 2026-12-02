@@ -108,7 +108,7 @@ type GitHubRelease struct {
 }
 
 var Config AppConfig
-var AppVersion = "5.2.1-WIN"
+var AppVersion = "5.2.2-WIN"
 var tunerLock sync.Mutex
 
 var keycodeMap = map[string]string{
@@ -899,13 +899,14 @@ func executeTuning(ctx context.Context, deviceIP string, ch Channel) {
 // 5. Hardware Diagnostics & Auto-Detection
 // ==========================================
 func getEncoderArgs() []string {
-	cmd := exec.Command("wmic", "path", "win32_VideoController", "get", "name")
+	// Query GPU name via PowerShell CIM instead of deprecated wmic
+	cmd := exec.Command("powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
-	
+
 	if err == nil {
 		outStr := strings.ToUpper(string(out))
-		
+
 		if strings.Contains(outStr, "NVIDIA") {
 			return []string{"-c:v", "h264_nvenc", "-preset", "p2", "-tune", "ll", "-b:v", "8000k", "-bufsize", "16000k", "-pix_fmt", "yuv420p"}
 		}
@@ -913,11 +914,175 @@ func getEncoderArgs() []string {
 			return []string{"-c:v", "h264_amf", "-usage", "lowlatency", "-b:v", "8000k", "-bufsize", "16000k", "-pix_fmt", "yuv420p"}
 		}
 		if strings.Contains(outStr, "INTEL") || strings.Contains(outStr, "UHD GRAPHICS") || strings.Contains(outStr, "HD GRAPHICS") {
-			return []string{"-c:v", "h264_qsv", "-look_ahead", "1", "-global_quality", "25"} 
+			return []string{
+				"-c:v", "h264_qsv",
+				"-low_power", "1",
+				"-preset", "veryfast",
+				"-b:v", "8000k",
+				"-maxrate", "9000k",
+				"-bufsize", "16000k",
+				"-g", "60",
+				"-pix_fmt", "nv12",
+			}
 		}
 	}
-	
+
 	return []string{"-c:v", "libx264", "-preset", "veryfast", "-b:v", "8000k", "-bufsize", "16000k", "-pix_fmt", "yuv420p"}
+}
+
+type AutoDetectResult struct {
+	VideoDevice DShowDevice `json:"video_device"`
+	AudioDevice DShowDevice `json:"audio_device"`
+	Status      string      `json:"status"` // "ok", "multiple_detected", "none_found"
+	Message     string      `json:"message"`
+}
+
+// getInternalDevices performs the actual DirectShow hardware scan via FFmpeg
+func getInternalDevices() DeviceList {
+	devices := DeviceList{Video: []DShowDevice{}, Audio: []DShowDevice{}}
+
+	ffmpeg := getFFmpegPath()
+	cmd := exec.Command(ffmpeg, "-list_devices", "true", "-f", "dshow", "-i", "dummy")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+
+	out, _ := cmd.CombinedOutput()
+	lines := strings.Split(string(out), "\n")
+	var currentType string
+
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+
+		if strings.Contains(line, "DirectShow video devices") {
+			currentType = "video"
+			continue
+		}
+		if strings.Contains(line, "DirectShow audio devices") {
+			currentType = "audio"
+			continue
+		}
+
+		if strings.Contains(line, "\"") {
+			parts := strings.Split(line, "\"")
+			if len(parts) >= 2 {
+				val := parts[1]
+
+				if strings.Contains(line, "Alternative name") {
+					if currentType == "video" && len(devices.Video) > 0 {
+						devices.Video[len(devices.Video)-1].ID = val
+					} else if currentType == "audio" && len(devices.Audio) > 0 {
+						devices.Audio[len(devices.Audio)-1].ID = val
+					}
+				} else {
+					newDev := DShowDevice{Name: val, ID: val}
+
+					if strings.Contains(line, "(video)") {
+						currentType = "video"
+					} else if strings.Contains(line, "(audio)") {
+						currentType = "audio"
+					}
+
+					if currentType == "video" {
+						devices.Video = append(devices.Video, newDev)
+					} else if currentType == "audio" {
+						devices.Audio = append(devices.Audio, newDev)
+					}
+				}
+			}
+		}
+	}
+
+	return devices
+}
+
+// apiDevices serves the existing dropdown endpoint
+func apiDevices(w http.ResponseWriter, r *http.Request) {
+	devices := getInternalDevices()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(devices)
+}
+
+func detectSingleCapturePair() AutoDetectResult {
+	devices := getInternalDevices()
+
+	var matchedVideo []DShowDevice
+	var matchedAudio []DShowDevice
+
+	// Common DirectShow naming patterns for USB HDMI capture cards (MS2130, MS2109, Elgato, etc.)
+	videoKeywords := []string{"usb", "capture", "hdmi", "cam link", "ms21", "video"}
+	ignoreVideo := []string{"integrated", "webcam", "facetime", "front", "rear", "obs", "virtual"}
+
+	for _, v := range devices.Video {
+		nameLower := strings.ToLower(v.Name)
+		ignored := false
+		for _, ig := range ignoreVideo {
+			if strings.Contains(nameLower, ig) {
+				ignored = true
+				break
+			}
+		}
+		if ignored {
+			continue
+		}
+
+		for _, kw := range videoKeywords {
+			if strings.Contains(nameLower, kw) {
+				matchedVideo = append(matchedVideo, v)
+				break
+			}
+		}
+	}
+
+	// Fallback: if no keyword matched but there's only 1 video device on the system, use it
+	if len(matchedVideo) == 0 && len(devices.Video) == 1 {
+		matchedVideo = append(matchedVideo, devices.Video[0])
+	}
+
+	if len(matchedVideo) == 0 {
+		return AutoDetectResult{
+			Status:  "none_found",
+			Message: "No USB video capture card detected. Check your USB connection.",
+		}
+	}
+
+	if len(matchedVideo) > 1 {
+		return AutoDetectResult{
+			Status:  "multiple_detected",
+			Message: fmt.Sprintf("Multiple capture cards detected (%d found). Please select the Video and Audio devices manually from the dropdowns to avoid USB bus conflicts.", len(matchedVideo)),
+		}
+	}
+
+	// Match corresponding Digital Audio Interface / USB Audio device
+	audioKeywords := []string{"digital audio interface", "usb", "capture", "hdmi", "ms21"}
+	for _, a := range devices.Audio {
+		nameLower := strings.ToLower(a.Name)
+		for _, kw := range audioKeywords {
+			if strings.Contains(nameLower, kw) {
+				matchedAudio = append(matchedAudio, a)
+				break
+			}
+		}
+	}
+
+	var selectedAudio DShowDevice
+	if len(matchedAudio) > 0 {
+		selectedAudio = matchedAudio[0]
+	} else if len(devices.Audio) > 0 {
+		selectedAudio = devices.Audio[0]
+	}
+
+	return AutoDetectResult{
+		VideoDevice: matchedVideo[0],
+		AudioDevice: selectedAudio,
+		Status:      "ok",
+		Message:     "Successfully paired USB capture card.",
+	}
+}
+
+// apiAutoDetectCapture handles the /api/auto_detect_capture endpoint requested by status.html
+func apiAutoDetectCapture(w http.ResponseWriter, r *http.Request) {
+	result := detectSingleCapturePair()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(result)
 }
 
 func apiProbeDevice(w http.ResponseWriter, r *http.Request) {
@@ -1000,67 +1165,6 @@ func apiUsbDevices(w http.ResponseWriter, r *http.Request) {
 		if len(parts) == 2 && parts[1] == "device" {
 			if !strings.Contains(parts[0], ":") && !strings.Contains(parts[0], ".") {
 				devices = append(devices, parts[0])
-			}
-		}
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(devices)
-}
-
-func apiDevices(w http.ResponseWriter, r *http.Request) {
-	devices := DeviceList{Video: []DShowDevice{}, Audio: []DShowDevice{}}
-
-	ffmpeg := getFFmpegPath()
-	cmd := exec.Command(ffmpeg, "-list_devices", "true", "-f", "dshow", "-i", "dummy")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-
-	out, _ := cmd.CombinedOutput()
-	lines := strings.Split(string(out), "\n")
-	var currentType string
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-
-		if strings.Contains(line, "DirectShow video devices") {
-			currentType = "video"
-			continue
-		}
-		if strings.Contains(line, "DirectShow audio devices") {
-			currentType = "audio"
-			continue
-		}
-
-		if strings.Contains(line, "\"") {
-			parts := strings.Split(line, "\"")
-			if len(parts) >= 2 {
-				val := parts[1]
-
-				if strings.Contains(line, "Alternative name") {
-					// Attach the unique hardware path to the last device we just added
-					if currentType == "video" && len(devices.Video) > 0 {
-						devices.Video[len(devices.Video)-1].ID = val
-					} else if currentType == "audio" && len(devices.Audio) > 0 {
-						devices.Audio[len(devices.Audio)-1].ID = val
-					}
-				} else {
-					// This is a new primary device name.
-					// We temporarily set ID to the friendly name, which acts as a backwards-compatible fallback 
-					// just in case FFmpeg doesn't output an Alternative Name for a specific device.
-					newDev := DShowDevice{Name: val, ID: val} 
-
-					if strings.Contains(line, "(video)") {
-						currentType = "video"
-					} else if strings.Contains(line, "(audio)") {
-						currentType = "audio"
-					}
-
-					if currentType == "video" {
-						devices.Video = append(devices.Video, newDev)
-					} else if currentType == "audio" {
-						devices.Audio = append(devices.Audio, newDev)
-					}
-				}
 			}
 		}
 	}
@@ -1177,13 +1281,53 @@ func statusPage(w http.ResponseWriter, r *http.Request) {
 
 func apiConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
+		tunerLock.Lock()
+		defer tunerLock.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(Config)
 	} else if r.Method == "POST" {
-		body, _ := io.ReadAll(r.Body)
-		json.Unmarshal(body, &Config)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "Failed to read request body", http.StatusBadRequest)
+			return
+		}
+
+		// Unmarshal into a fresh struct so old slice elements never merge into new ones
+		var newConfig AppConfig
+		if err := json.Unmarshal(body, &newConfig); err != nil {
+			http.Error(w, "Invalid JSON configuration", http.StatusBadRequest)
+			return
+		}
+
+		tunerLock.Lock()
+		// Preserve runtime-only tuner state (InUse / ActiveProvider) across config saves
+		runtimeState := make(map[string]struct {
+			InUse          bool
+			ActiveProvider string
+		})
+		for _, t := range Config.Tuners {
+			runtimeState[t.DeviceIP] = struct {
+				InUse          bool
+				ActiveProvider string
+			}{t.InUse, t.ActiveProvider}
+		}
+		for i := range newConfig.Tuners {
+			if state, ok := runtimeState[newConfig.Tuners[i].DeviceIP]; ok {
+				newConfig.Tuners[i].InUse = state.InUse
+				newConfig.Tuners[i].ActiveProvider = state.ActiveProvider
+			}
+		}
+
+		// Ensure Port is preserved if omitted by the client
+		if newConfig.Port == 0 {
+			newConfig.Port = Config.Port
+		}
+
+		Config = newConfig
 		saveConfig()
-		setupLogging() // Instantly attach or detach the file logger based on the new setting
+		tunerLock.Unlock()
+
+		setupLogging()
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status": "success"}`))
 	}
@@ -2419,6 +2563,7 @@ func main() {
 	http.HandleFunc("/api/export_config", apiExportConfig)
 	http.HandleFunc("/api/import_config", apiImportConfig)
 	http.HandleFunc("/api/devices", apiDevices)
+	http.HandleFunc("/api/auto_detect_capture", apiAutoDetectCapture)
 	http.HandleFunc("/api/download_log", apiDownloadLog)
 	http.HandleFunc("/api/probe_device", apiProbeDevice)
 	http.HandleFunc("/api/active_tuners", apiActiveTuners)
