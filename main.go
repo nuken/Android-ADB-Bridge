@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"math"
+	"strconv"
 	"golang.org/x/mod/semver"
 )
 
@@ -108,7 +110,7 @@ type GitHubRelease struct {
 }
 
 var Config AppConfig
-var AppVersion = "5.2.2-WIN"
+var AppVersion = "5.2.6-WIN"
 var tunerLock sync.Mutex
 
 var keycodeMap = map[string]string{
@@ -911,17 +913,23 @@ func getEncoderArgs() []string {
 			return []string{"-c:v", "h264_nvenc", "-preset", "p2", "-tune", "ll", "-b:v", "8000k", "-bufsize", "16000k", "-pix_fmt", "yuv420p"}
 		}
 		if strings.Contains(outStr, "AMD") || strings.Contains(outStr, "RADEON") {
-			return []string{"-c:v", "h264_amf", "-usage", "lowlatency", "-b:v", "8000k", "-bufsize", "16000k", "-pix_fmt", "yuv420p"}
+			return []string{
+				"-c:v", "h264_amf",
+				"-usage", "lowlatency",
+				"-quality", "balanced",
+				"-b:v", "8000k",
+				"-maxrate", "9000k",
+				"-bufsize", "16000k",
+				"-pix_fmt", "nv12",
+			}
 		}
 		if strings.Contains(outStr, "INTEL") || strings.Contains(outStr, "UHD GRAPHICS") || strings.Contains(outStr, "HD GRAPHICS") {
 			return []string{
 				"-c:v", "h264_qsv",
-				"-low_power", "1",
 				"-preset", "veryfast",
 				"-b:v", "8000k",
 				"-maxrate", "9000k",
 				"-bufsize", "16000k",
-				"-g", "60",
 				"-pix_fmt", "nv12",
 			}
 		}
@@ -1085,6 +1093,70 @@ func apiAutoDetectCapture(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(result)
 }
 
+func normalizeCaptureFPS(raw string) string {
+	val, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || val <= 0 {
+		return ""
+	}
+	// Snap DirectShow 100ns tick rounding (e.g. 59.9999, 60.0002) to clean integers,
+	// while preserving true NTSC rates (59.94, 29.97).
+	rounded := math.Round(val)
+	if math.Abs(val-rounded) < 0.05 {
+		return strconv.Itoa(int(rounded))
+	}
+	return strconv.FormatFloat(val, 'f', 2, 64)
+}
+
+func getGOPSize(captureFPS string) string {
+	trimmed := strings.TrimSpace(captureFPS)
+	if trimmed == "" {
+		return "30"
+	}
+	val, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || val <= 0 {
+		return "60"
+	}
+	return strconv.Itoa(int(math.Round(val)))
+}
+
+func appendDShowInputArgs(args []string, tuner *Tuner, dshowInput string) []string {
+	captureFormat := tuner.CaptureFormat
+	if captureFormat == "" {
+		captureFormat = "mjpeg"
+	}
+	captureSize := tuner.CaptureSize
+	if captureSize == "" {
+		captureSize = "1920x1080"
+	}
+	captureFPS := tuner.CaptureFPS
+	if captureFPS == "" {
+		captureFPS = "30"
+	}
+
+	args = append(args,
+		"-rtbufsize", "512M",
+		"-f", "dshow",
+	)
+
+	if captureSize != "auto" {
+		args = append(args, "-video_size", captureSize)
+	}
+	if captureFPS != "auto" {
+		if cleanFPS := normalizeCaptureFPS(captureFPS); cleanFPS != "" {
+			args = append(args, "-framerate", cleanFPS)
+		}
+	}
+	if captureFormat != "auto" {
+		formatFlag := "-vcodec"
+		if captureFormat == "nv12" || captureFormat == "yuyv422" || captureFormat == "yuy2" {
+			formatFlag = "-pixel_format"
+		}
+		args = append(args, formatFlag, captureFormat)
+	}
+
+	return append(args, "-i", dshowInput)
+}
+
 func apiProbeDevice(w http.ResponseWriter, r *http.Request) {
 	devName := r.URL.Query().Get("name")
 	if devName == "" {
@@ -1095,11 +1167,11 @@ func apiProbeDevice(w http.ResponseWriter, r *http.Request) {
 	ffmpeg := getFFmpegPath()
 	cmd := exec.Command(ffmpeg, "-f", "dshow", "-list_options", "true", "-i", fmt.Sprintf("video=%s", devName))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	
+
 	out, _ := cmd.CombinedOutput()
 
 	re := regexp.MustCompile(`(?:pixel_format|vcodec)=([a-zA-Z0-9_]+).*?max s=([0-9]+x[0-9]+) fps=([0-9.]+)`)
-	
+
 	var bestOption ProbeResult
 	bestScore := -1
 
@@ -1109,7 +1181,10 @@ func apiProbeDevice(w http.ResponseWriter, r *http.Request) {
 		if len(matches) == 4 {
 			format := matches[1]
 			size := matches[2]
-			fps := matches[3]
+			fps := normalizeCaptureFPS(matches[3])
+			if fps == "" {
+				fps = "30"
+			}
 
 			score := 0
 			if size == "1920x1080" {
@@ -1138,10 +1213,8 @@ func apiProbeDevice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if bestOption.Size == "" {
-		bestOption = ProbeResult{Format: "mjpeg", Size: "1920x1080", FPS: "60"} 
+		bestOption = ProbeResult{Format: "mjpeg", Size: "1920x1080", FPS: "30"}
 	}
-
-	bestOption.FPS = strings.TrimSuffix(bestOption.FPS, ".000")
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(bestOption)
@@ -1578,29 +1651,11 @@ func streamHandler(w http.ResponseWriter, r *http.Request) {
 	if tuner.Type == "local" {
 		ffmpeg := getFFmpegPath()
 
-		captureFormat := tuner.CaptureFormat
-		if captureFormat == "" {
-			captureFormat = "mjpeg" 
-		}
-		captureSize := tuner.CaptureSize
-		if captureSize == "" {
-			captureSize = "1920x1080" 
-		}
-		captureFPS := tuner.CaptureFPS
-		if captureFPS == "" {
-			captureFPS = "60" 
-		}
-
-		formatFlag := "-vcodec"
-		if captureFormat == "nv12" || captureFormat == "yuyv422" || captureFormat == "yuy2" {
-			formatFlag = "-pixel_format"
-		}
-
-		vfArg := "setpts=PTS-STARTPTS,format=nv12"
+		vfArg := "setpts=PTS-STARTPTS,scale=1920:1080:flags=fast_bilinear,format=nv12"
 		if tuner.DeinterlaceMode == "tff" {
-			vfArg = "setpts=PTS-STARTPTS,bwdif=mode=1:parity=0,format=nv12"
+			vfArg = "setpts=PTS-STARTPTS,bwdif=mode=1:parity=0,scale=1920:1080:flags=fast_bilinear,format=nv12"
 		} else if tuner.DeinterlaceMode == "bff" {
-			vfArg = "setpts=PTS-STARTPTS,bwdif=mode=1:parity=1,format=nv12"
+			vfArg = "setpts=PTS-STARTPTS,bwdif=mode=1:parity=1,scale=1920:1080:flags=fast_bilinear,format=nv12"
 		}
 
 		if blackoutMs > 0 {
@@ -1625,22 +1680,13 @@ func streamHandler(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		
+
 		if isQSV {
-			args = append(args, "-init_hw_device", "qsv=hw", "-filter_hw_device", "hw")
+			args = append(args, "-init_hw_device", "qsv=hw")
 		}
 
-		args = append(args,
-			"-rtbufsize", "256M",
-			"-thread_queue_size", "1024",
-			"-f", "dshow",
-			"-video_size", captureSize,
-			"-framerate", captureFPS,
-			formatFlag, captureFormat, 
-			"-i", dshowInput,
-			"-vf", vfArg,
-		)
-		
+		args = appendDShowInputArgs(args, tuner, dshowInput)
+		args = append(args, "-vf", vfArg)
 		args = append(args, encoderArgs...)
 
 		args = append(args,
@@ -1663,15 +1709,17 @@ func streamHandler(w http.ResponseWriter, r *http.Request) {
 		afArg += ",aresample=async=1"
 		args = append(args, "-af", afArg)
 
+		gopSize := getGOPSize(tuner.CaptureFPS)
+
 		args = append(args,
 			// Video Keyframe Settings (Force 1-second GOP for fast tuning)
-			"-g", captureFPS,
-			"-keyint_min", captureFPS,
+			"-g", gopSize,
+			"-keyint_min", gopSize,
 			"-sc_threshold", "0",
-			
+
 			// Audio Settings
 			"-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-			
+
 			// Muxer Settings optimized for Channels DVR fast-start
 			"-f", "mpegts",
 			"-mpegts_flags", "+resend_headers",
@@ -1682,10 +1730,19 @@ func streamHandler(w http.ResponseWriter, r *http.Request) {
 		cmd := exec.CommandContext(r.Context(), ffmpeg, args...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 
+		log.Printf("[%s] Starting FFmpeg: %s %s\n", tuner.DeviceIP, ffmpeg, strings.Join(args, " "))
+
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			log.Println("FFmpeg stdout error:", err)
 			http.Error(w, "Capture card stdout error", http.StatusInternalServerError)
+			return
+		}
+
+		stderr, err := cmd.StderrPipe()
+		if err != nil {
+			log.Println("FFmpeg stderr error:", err)
+			http.Error(w, "Capture card stderr error", http.StatusInternalServerError)
 			return
 		}
 
@@ -1695,29 +1752,41 @@ func streamHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// Stream FFmpeg stderr into tuner_proxy.log
+		go func() {
+			errBytes, _ := io.ReadAll(stderr)
+			if len(errBytes) > 0 {
+				log.Printf("[%s FFmpeg stderr]\n%s\n", tuner.DeviceIP, strings.TrimSpace(string(errBytes)))
+			}
+		}()
+
 		// Enable chunk flushing for immediate playback delivery
 		flusher, canFlush := w.(http.Flusher)
 
-		// Direct stream loop (eliminates goroutine leaks and excess memory allocations)
+		// Direct stream loop
 		buf := make([]byte, 32*1024)
+		totalBytes := 0
 		for {
-			// Stop reading if Channels DVR disconnects
 			if r.Context().Err() != nil {
+				log.Printf("[%s] Client disconnected (bytes sent: %d)\n", tuner.DeviceIP, totalBytes)
 				break
 			}
 
 			n, err := stdout.Read(buf)
 			if n > 0 {
+				totalBytes += n
 				if _, wErr := w.Write(buf[:n]); wErr != nil {
-					break // Client disconnected during write
+					log.Printf("[%s] HTTP write error: %v\n", tuner.DeviceIP, wErr)
+					break
 				}
 				if canFlush {
 					flusher.Flush()
 				}
 			}
-			
+
 			if err != nil {
-				break // FFmpeg closed stdout (EOF or crash)
+				log.Printf("[%s] FFmpeg stdout closed (err: %v, bytes sent: %d)\n", tuner.DeviceIP, err, totalBytes)
+				break
 			}
 		}
 
@@ -1927,29 +1996,12 @@ func vodStreamHandler(w http.ResponseWriter, r *http.Request) {
 			// Start capture pipeline
 			if tuner.Type == "local" {
 				ffmpeg := getFFmpegPath()
-				captureFormat := tuner.CaptureFormat
-				if captureFormat == "" {
-					captureFormat = "mjpeg"
-				}
-				captureSize := tuner.CaptureSize
-				if captureSize == "" {
-					captureSize = "1920x1080"
-				}
-				captureFPS := tuner.CaptureFPS
-				if captureFPS == "" {
-					captureFPS = "60"
-				}
 
-				formatFlag := "-vcodec"
-				if captureFormat == "nv12" || captureFormat == "yuyv422" || captureFormat == "yuy2" {
-					formatFlag = "-pixel_format"
-				}
-
-				vfArg := "setpts=PTS-STARTPTS,format=nv12"
+				vfArg := "setpts=PTS-STARTPTS,scale=1920:1080:flags=fast_bilinear,format=nv12"
 				if tuner.DeinterlaceMode == "tff" {
-					vfArg = "setpts=PTS-STARTPTS,bwdif=mode=1:parity=0,format=nv12"
+					vfArg = "setpts=PTS-STARTPTS,bwdif=mode=1:parity=0,scale=1920:1080:flags=fast_bilinear,format=nv12"
 				} else if tuner.DeinterlaceMode == "bff" {
-					vfArg = "setpts=PTS-STARTPTS,bwdif=mode=1:parity=1,format=nv12"
+					vfArg = "setpts=PTS-STARTPTS,bwdif=mode=1:parity=1,scale=1920:1080:flags=fast_bilinear,format=nv12"
 				}
 
 				// ADD THE BLACKOUT DRAWBOX FILTER
@@ -1973,19 +2025,11 @@ func vodStreamHandler(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if isQSV {
-					args = append(args, "-init_hw_device", "qsv=hw", "-filter_hw_device", "hw")
+					args = append(args, "-init_hw_device", "qsv=hw")
 				}
 
-				args = append(args,
-					"-rtbufsize", "256M",
-					"-thread_queue_size", "1024",
-					"-f", "dshow",
-					"-video_size", captureSize,
-					"-framerate", captureFPS,
-					formatFlag, captureFormat,
-					"-i", dshowInput,
-					"-vf", vfArg,
-				)
+				args = appendDShowInputArgs(args, tuner, dshowInput)
+				args = append(args, "-vf", vfArg)
 				args = append(args, encoderArgs...)
 				args = append(args,
 					"-color_primaries", "bt709",
@@ -1998,7 +2042,7 @@ func vodStreamHandler(w http.ResponseWriter, r *http.Request) {
 				if tuner.AudioDelayMs > 0 {
 					afArg += fmt.Sprintf(",adelay=%d|%d", tuner.AudioDelayMs, tuner.AudioDelayMs)
 				}
-				
+
 				// ADD THE BLACKOUT VOLUME FILTER
 				if blackoutMs > 0 {
 					splashSecs := float64(blackoutMs) / 1000.0
@@ -2006,7 +2050,12 @@ func vodStreamHandler(w http.ResponseWriter, r *http.Request) {
 				}
 				afArg += ",aresample=async=1"
 				args = append(args, "-af", afArg)
+
+				gopSize := getGOPSize(tuner.CaptureFPS)
+
 				args = append(args,
+					"-g", gopSize,
+					"-keyint_min", gopSize,
 					"-c:a", "aac", "-b:a", "192k", "-ar", "48000",
 					"-f", "mpegts", "-muxrate", "10M",
 					"pipe:1",
@@ -2015,9 +2064,16 @@ func vodStreamHandler(w http.ResponseWriter, r *http.Request) {
 				cmd := exec.CommandContext(ctx, ffmpeg, args...)
 				cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 
+				log.Printf("[VOD %s] Starting FFmpeg: %s %s\n", sessionKey, ffmpeg, strings.Join(args, " "))
+
 				stdout, err := cmd.StdoutPipe()
 				if err != nil {
 					log.Println("FFmpeg stdout pipe error:", err)
+					return
+				}
+				stderr, err := cmd.StderrPipe()
+				if err != nil {
+					log.Println("FFmpeg stderr pipe error:", err)
 					return
 				}
 				if err := cmd.Start(); err != nil {
@@ -2025,6 +2081,12 @@ func vodStreamHandler(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 
+				go func() {
+					errBytes, _ := io.ReadAll(stderr)
+					if len(errBytes) > 0 {
+						log.Printf("[VOD %s FFmpeg stderr]\n%s\n", sessionKey, strings.TrimSpace(string(errBytes)))
+					}
+				}()
 				buf := make([]byte, 32*1024)
 				for {
 					n, err := stdout.Read(buf)

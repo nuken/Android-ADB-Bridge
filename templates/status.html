@@ -284,13 +284,16 @@
                 <div id="group-local-advanced" style="display:none; background: #2a2a2a; padding: 15px; border-radius: 8px; margin-bottom: 15px; border: 1px solid #444;">
                     <h4 style="margin-top: 0; color: var(--primary-color); border-bottom: 1px solid #444; padding-bottom: 5px;">Hardware Capture Settings</h4>
                     
-                    <div class="form-group" style="display: flex; gap: 10px; align-items: flex-end;">
-                        <div style="flex: 1;">
+                    <div class="form-group" style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
+                        <div style="flex: 1; min-width: 180px;">
                             <label>Video Capture Device</label>
                             <select id="tuner-video-dev"></select>
                         </div>
                         <button type="button" class="button" style="background-color: var(--success-color); height: 40px; border-radius: 8px;" onclick="autoDetectCard()">
                             <i class="fa-solid fa-wand-magic-sparkles"></i> Auto-Detect
+                        </button>
+                        <button type="button" class="button" style="background-color: #6b7280; height: 40px; border-radius: 8px;" onclick="setDriverDefaultCapture()" title="Let DirectShow use native card defaults">
+                            <i class="fa-solid fa-sliders"></i> Driver Default
                         </button>
                     </div>
                     
@@ -1442,6 +1445,17 @@
         display.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Auto-detection failed.';
     }
 }
+
+        function setDriverDefaultCapture() {
+            document.getElementById('tuner-capture-format').value = 'auto';
+            document.getElementById('tuner-capture-size').value = 'auto';
+            document.getElementById('tuner-capture-fps').value = 'auto';
+
+            const display = document.getElementById('capture-settings-display');
+            display.style.color = '#7dd3fc';
+            display.innerHTML = '<i class="fa-solid fa-sliders"></i> Mode: <strong>Driver Default (Unconstrained)</strong><br>' +
+                '<span style="color:#ccc; font-size:0.85em;">FFmpeg will let the capture card negotiate its native format, resolution, and FPS.</span>';
+        }
 
         function moveChannel(idx, direction) {
             if (idx + direction < 0 || idx + direction >= config.channels.length) return;
