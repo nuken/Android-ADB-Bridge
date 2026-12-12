@@ -43,6 +43,7 @@ During installation, the setup wizard will silently run a script to add the appl
 - [10. Cloud & Local Channel Packs](#10-cloud--local-channel-packs)
 - [11. Direct USB ADB Connections (Wired Mode)](#11-direct-usb-adb-connections-wired-mode)
 - [12. Device Tools & App Inspector (New!)](#12-device-tools--app-inspector-new)
+- [13. Building from Source & Required Binaries](#13-building-from-source--required-binaries)
 
 ---
 
@@ -247,3 +248,23 @@ Version 5.1.7 introduces built-in diagnostic and management utilities to keep yo
 * **App Inspector:** Automatically detect and copy the exact `Package Name` and `Activity Component` from any running app directly into your Provider settings with a live visual screen confirmation.
 * **Tuner ADB Tools:** Click the green wrench icon next to any tuner to reboot the stick, force-trim app caches to free up storage, lock display output to 1080p, prevent idle sleep, or inject text/passwords into on-screen input boxes.
 * **ADB Key Vault:** Backup and restore your cryptographic ADB authorization keys (`adbkey` / `adbkey.pub`). When migrating your DVR setup to a new computer, simply import your key vault backup so your devices connect instantly without triggering the on-screen "Allow USB debugging" prompt again.
+
+---
+
+## 13. Building from Source & Required Binaries
+
+*Built and tested with the latest dependencies as of 12/12/2026.*
+
+Because binary executables are not tracked in this repository, you will need to download the third-party runtime dependencies below and place them in the **root directory** of the project (alongside `main.go` and `setup.iss`) before compiling the application or building the Windows installer.
+
+### Required Runtime Files (Place in Project Root)
+
+| Dependency | Version | Source | Required Files |
+| :--- | :--- | :--- | :--- |
+| **Android SDK Platform Tools** | `37.0.4` | [Download for Windows](https://developer.android.com/tools/releases/platform-tools) | `adb.exe`<br>`AdbWinApi.dll`<br>`AdbWinUsbApi.dll` |
+| **FFmpeg (Gyan.dev Essentials)** | `2026-12-10-git-3166f4523b` | [Download ffmpeg-git-essentials.7z](https://www.gyan.dev/ffmpeg/builds/ffmpeg-git-essentials.7z) | `ffmpeg.exe` *(inside the archive's `bin\` folder)* |
+
+### Build & Packaging Toolchain
+
+* **Go:** Built on [Go 1.27.5](https://go.dev/doc/install) (`go build -ldflags="-H=windowsgui" -o AndroidBridge.exe`).
+* **Installer:** Packaged with [Inno Setup 7.1.1](https://jrsoftware.org/inno-setup) using `setup.iss`.
