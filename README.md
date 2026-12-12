@@ -147,7 +147,7 @@ If you are using a LinkPi or similar hardware encoder box, log into its web sett
 
 ## 7. Using a Local USB Capture Card (New!)
 
-If you don't want to buy or configure a network encoder (like a LinkPi), you can now use a standard, inexpensive USB HDMI capture dongle plugged directly into your PC! The Android Bridge will automatically find the capture card, grab the video, and send it straight to your DVR.
+If you don't want to buy or configure a network encoder (like a LinkPi), you can use a standard, inexpensive USB HDMI capture dongle plugged directly into your PC! The Android Bridge will automatically find the capture card, grab the video, and send it straight to your DVR.
 
 **Step 1: The Hardware Setup**
 
@@ -161,10 +161,11 @@ If you don't want to buy or configure a network encoder (like a LinkPi), you can
 2. Click **Add Device** under the Tuners section.
 3. Enter a friendly name and the IP address of your Android stick.
 4. Change the **Capture Type** dropdown to **Local USB Capture Card**.
-5. The app will automatically search your PC for connected hardware. Simply select your capture card from the **Video** and **Audio** dropdown menus (it will usually be named something like `USB3 Video`, `USB Video`, or `FHD Capture`).
-6. Click **Save**. The dashboard will display a green checkmark once the camera is ready to stream!
+5. Click the green **Auto-Detect** button to automatically pair your capture card's video and audio devices and probe its optimal resolution, framerate, and pixel format—or manually select your capture card from the **Video** and **Audio** dropdown menus (usually named something like `USB3.0 Video`, `USB Video`, or `FHD Capture`).
+6. *(Optional — For Generic / Stubborn Cards)* If a generic capture card fails to start or rejects probed settings with an I/O error, click the **Driver Default** button next to **Auto-Detect**. This leaves resolution, framerate, and pixel format unconstrained so Windows DirectShow negotiates the capture card's native driver defaults automatically. *(Note: On USB 2.0 capture dongles, Driver Default may run at a lower framerate due to uncompressed USB 2.0 bandwidth limits; a USB 3.0 capture card is recommended if using this mode).*
+7. Click **Apply**, then click **Save Now** on the bottom banner. The dashboard will display a green checkmark once the capture device is ready to stream!
 
-> ** Pro-Tip for Multiple Dongles:**
+> **Pro-Tip for Multiple Dongles:**
 > A single 1080p video stream uses a lot of USB bandwidth. If you are plugging **two** capture cards into the same PC, try to spread them out. Plug one into the back of your computer (directly into the motherboard) and plug the second one into the front panel of your PC case. This prevents the USB ports from getting overloaded and guarantees smooth playback.
 
 ---
