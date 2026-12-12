@@ -255,7 +255,7 @@ Version 5.1.7 introduces built-in diagnostic and management utilities to keep yo
 
 *Built and tested with the latest dependencies as of 12/12/2026.*
 
-Because large third-party executables are not tracked in this repository, you will need to download the required runtime binaries below and place them in the **root directory** of the project (alongside `main.go`, `setup.iss`, and `build.bat`) before building[cite: 3].
+Because large third-party executables are not tracked in this repository, you will need to download the required runtime binaries below and place them in the **root directory** of the project (alongside `main.go`, `setup.iss`, and `build.bat`) before building.
 
 ### Required Runtime Files (Place in Project Root)
 
